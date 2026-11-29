@@ -7,9 +7,12 @@ import torch
 from tensordict import TensorDict
 
 class FunctionalBrakingGuard:
-    def __init__(self, actor, calibration, anchor, budget, action_names, action_scale, scope="all"):
+    def __init__(self, actor, calibration, anchor, budget, action_names, action_scale, scope="all", projection_mode="anchor"):
         if not math.isfinite(budget) or budget <= 0:
             raise ValueError('Functional braking budget must be finite and positive.')
+        if projection_mode not in ("anchor", "incremental"):
+            raise ValueError('Unknown functional projection mode.')
+        self.projection_mode = projection_mode
         self.actor = actor
         self.device = next(actor.parameters()).device
         if self.device.type == 'cuda':torch.backends.cuda.matmul.allow_tf32 = False
@@ -24,6 +27,9 @@ class FunctionalBrakingGuard:
         actor.obs_normalizer.until = 0
         self.protected = {k:v.clone() for k,v in seed.items() if not k.startswith('mlp.')}
         self.seed = {k:seed[k].clone() for k in self.parameters}
+        # A proposal is still checked against the ORIGINAL fixed anchor.
+        # Only the line-search base changes; the cumulative budget never moves.
+        self.accepted = {k:p.detach().clone() for k,p in self.parameters.items()}
         data = torch.load(calibration, map_location='cpu', weights_only=True)
         if list(data['action_names']) != list(action_names):raise ValueError('Functional guard action order mismatch.')
         self.scale = data['scale'].reshape(-1,len(action_names))[0].to(self.device)
@@ -85,25 +91,47 @@ class FunctionalBrakingGuard:
             for k,p in self.parameters.items():p.copy_(self.seed[k])
             raise ValueError('Nonfinite functional guard proposal; restored anchor mean.')
         raw = torch.cat((self.fixed,self.recent),0)
-        retained = 1.
-        for _ in range(17):
-            for k,p in self.parameters.items():p.copy_(self.seed[k]+retained*(proposal[k]-self.seed[k]))
-            self._preserve_arm_head(proposal)
-            maximum = self._bound(raw)
-            if maximum<=self.budget*.999:break
-            retained *= .5
-        else:
+        bases = [(self.accepted, 0.), (self.seed, 1.)] if self.projection_mode == "incremental" else [(self.seed, 0.)]
+        success = False
+        for base, fallback in bases:
+            # New recent observations can invalidate the previous accepted policy.
+            # In that case search from the original anchor, never ignore the replay.
+            if self.projection_mode == "incremental":
+                for k,p in self.parameters.items():p.copy_(base[k])
+                self._preserve_arm_head(proposal)
+                if self._bound(raw)>self.budget*.999:continue
+            retained = 1.
+            for _ in range(17):
+                for k,p in self.parameters.items():p.copy_(base[k]+retained*(proposal[k]-base[k]))
+                self._preserve_arm_head(proposal)
+                maximum = self._bound(raw)
+                if maximum<=self.budget*.999:
+                    success = True
+                    break
+                retained *= .5
+            if success:break
+        if not success:
             retained = 0.
+            fallback = 1.
             for k,p in self.parameters.items():p.copy_(self.seed[k])
             self._preserve_arm_head(proposal)
             maximum = self._bound(raw)
         if maximum>self.budget:raise RuntimeError('Functional braking bound failed after rollback.')
-        return dict(amp_braking_guard_max_rad=maximum,amp_braking_guard_retained_fraction=retained,amp_braking_guard_states=len(raw))
+        self.accepted = {k:p.detach().clone() for k,p in self.parameters.items()}
+        return dict(amp_braking_guard_max_rad=maximum,amp_braking_guard_retained_fraction=retained,
+                    amp_braking_guard_states=len(raw),amp_braking_guard_anchor_fallback=fallback,
+                    amp_braking_guard_incremental=float(self.projection_mode=="incremental"))
 
-    def save(self):return dict(identity=self.identity,recent=self.recent.clone())
+    def save(self):
+        return dict(identity=self.identity,recent=self.recent.clone(),projection_mode=self.projection_mode)
 
     def restore(self, state):
         if state['identity']!=self.identity:raise ValueError('Functional braking guard configuration changed.')
+        # Legacy checkpoints have no projection_mode and can opt in explicitly.
+        # Once saved, resume must retain the recorded method.
+        if state.get('projection_mode',self.projection_mode)!=self.projection_mode:
+            raise ValueError('Functional projection mode changed on resume.')
+        self.accepted = {k:p.detach().clone() for k,p in self.parameters.items()}
         raw=state['recent'].to(self.device)
         if raw.ndim!=2 or raw.shape[1]!=self.fixed.shape[1] or len(raw)>4096 or not torch.isfinite(raw).all():raise ValueError('Invalid functional braking replay observations.')
         self.recent=raw.clone()

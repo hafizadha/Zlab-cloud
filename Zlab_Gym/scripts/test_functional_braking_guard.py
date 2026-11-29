@@ -48,4 +48,41 @@ class ScopedGuardTest(unittest.TestCase):
    allguard=FunctionalBrakingGuard(a,cal,cp,.01,names,torch.ones(21))
    with self.assertRaisesRegex(ValueError,'configuration'):allguard.restore(saved)
    with self.assertRaisesRegex(ValueError,'scope'):FunctionalBrakingGuard(a,cal,cp,.01,names,torch.ones(21),scope='typo')
+class IncrementalProjectionTest(unittest.TestCase):
+ def test_keeps_accepted_component_without_reanchoring_budget(self):
+  torch.manual_seed(77);a=Actor();x=torch.randn(180,4)
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp);cp=root/'anchor.pt';cal=root/'cal.pt'
+   with torch.no_grad():
+    for p in a.mlp.parameters():p.zero_()
+   torch.save({'actor_state_dict':copy.deepcopy(a.state_dict())},cp)
+   torch.save({'observations':x,'commands':torch.zeros(180),'action_names':['a','b'],'scale':torch.ones(2)},cal)
+   g=FunctionalBrakingGuard(a,cal,cp,.01,['a','b'],torch.ones(2),projection_mode='incremental')
+   with torch.no_grad():a.mlp[-1].bias[1]=.006
+   self.assertEqual(g.project()['amp_braking_guard_retained_fraction'],1.)
+   with torch.no_grad():a.mlp[-1].bias[0]=1.
+   result=g.project()
+   self.assertLessEqual(g._bound(x),.01)
+   self.assertAlmostEqual(float(a.mlp[-1].bias[1]),.006,places=7)
+   self.assertGreater(float(a.mlp[-1].bias[0]),0.)
+   self.assertEqual(result['amp_braking_guard_anchor_fallback'],0.)
+   state=g.save();self.assertEqual(state['projection_mode'],'incremental');g.restore(state)
+   other=FunctionalBrakingGuard(a,cal,cp,.01,['a','b'],torch.ones(2))
+   with self.assertRaisesRegex(ValueError,'projection mode'):other.restore(state)
+ def test_fresh_counterexample_forces_original_anchor_fallback(self):
+  torch.manual_seed(78);a=Actor();x=torch.zeros(180,4)
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp);cp=root/'anchor.pt';cal=root/'cal.pt'
+   torch.save({'actor_state_dict':copy.deepcopy(a.state_dict())},cp)
+   torch.save({'observations':x,'commands':torch.zeros(180),'action_names':['a','b'],'scale':torch.ones(2)},cal)
+   g=FunctionalBrakingGuard(a,cal,cp,.01,['a','b'],torch.ones(2),projection_mode='incremental')
+   with torch.no_grad():a.mlp[0].weight.add_(1.)
+   g.project()
+   fresh=torch.randn(180,4)*100
+   g.observe(TensorDict({'actor':fresh},batch_size=[180]),torch.ones(180,dtype=torch.bool))
+   with torch.no_grad():a.mlp[-1].bias.add_(.001)
+   result=g.project()
+   self.assertEqual(result['amp_braking_guard_anchor_fallback'],1.)
+   self.assertLessEqual(g._bound(torch.cat((x,fresh))),.01)
+   for k,v in g.protected.items():self.assertTrue(torch.equal(a.state_dict()[k],v))
 if __name__=='__main__':unittest.main()

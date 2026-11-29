@@ -111,6 +111,7 @@ class BallSprintOnPolicyRunner(VelocityOnPolicyRunner):
                                       feature_mode=os.environ.get("ZLAB_AMP_FEATURE_MODE", "full"),
                                       braking_guard_mode=os.environ.get("ZLAB_AMP_BRAKING_GUARD_MODE", "head"),
                                       braking_guard_scope=os.environ.get("ZLAB_AMP_BRAKING_GUARD_SCOPE", "all"),
+                                      functional_guard_projection=os.environ.get("ZLAB_AMP_FUNCTIONAL_GUARD_PROJECTION", "anchor"),
                                       stop_arm_aux=os.environ.get("ZLAB_AMP_STOP_ARM_AUX") == "1",
                                       braking_guard_projection=os.environ.get("ZLAB_AMP_BRAKING_GUARD_PROJECTION", "uniform"))
 
