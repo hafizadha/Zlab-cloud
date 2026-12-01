@@ -113,6 +113,7 @@ class BallSprintOnPolicyRunner(VelocityOnPolicyRunner):
                                       braking_guard_scope=os.environ.get("ZLAB_AMP_BRAKING_GUARD_SCOPE", "all"),
                                       functional_guard_projection=os.environ.get("ZLAB_AMP_FUNCTIONAL_GUARD_PROJECTION", "anchor"),
                                       stop_arm_aux=os.environ.get("ZLAB_AMP_STOP_ARM_AUX") == "1",
+                                      stop_arm_curriculum_hours=float(os.environ.get("ZLAB_AMP_STOP_ARM_CURRICULUM_HOURS", "0")),
                                       braking_guard_projection=os.environ.get("ZLAB_AMP_BRAKING_GUARD_PROJECTION", "uniform"))
 
     def save(self, path: str, infos=None):
@@ -594,7 +595,8 @@ class RelaxedStopArms(ManagerTermBase):
         self._target = torch.tensor(list(STANDING_ARM_POSE.values()), device=env.device)
 
     def pose_error(self):
-        return self._env.scene["robot"].data.joint_pos[:, self._joint_ids] - self._target
+        target = getattr(self._env, "stop_arm_curriculum_target", self._target)
+        return self._env.scene["robot"].data.joint_pos[:, self._joint_ids] - target
 
     def __call__(self, env):
         hold_seconds = env.command_manager.get_term("twist").stop_steps * env.step_dt

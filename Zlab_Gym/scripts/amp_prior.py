@@ -16,7 +16,7 @@ class MotionPriorPPO:
                  joint_position_std_floor=0.1, pose_guidance_weight=0.0, arm_only=False,
                  leg_only=False, braking_guard_data=None, braking_guard_anchor=None,
                  braking_guard_budget=0.01, feature_mode="full",
-                 braking_guard_projection="uniform", pose_guidance_std=0.75, discriminator_learning_rate=1e-4, braking_guard_mode="head", braking_guard_scope="all", stop_arm_aux=False, functional_guard_projection="anchor"):
+                 braking_guard_projection="uniform", pose_guidance_std=0.75, discriminator_learning_rate=1e-4, braking_guard_mode="head", braking_guard_scope="all", stop_arm_aux=False, functional_guard_projection="anchor", stop_arm_curriculum_hours=0.):
         if braking_guard_mode not in ("head", "functional"):
             raise ValueError("Unknown braking guard mode.")
         if braking_guard_mode == "functional" and not braking_guard_data:
@@ -33,6 +33,13 @@ class MotionPriorPPO:
         self.braking_guard_scope = braking_guard_scope
         self.stop_arm_aux = bool(stop_arm_aux)
         self.arm_aux_samples = []
+        from scripts.stop_arm_aux import ArmTargetCurriculum
+        self.arm_curriculum = ArmTargetCurriculum(stop_arm_curriculum_hours)
+        if stop_arm_curriculum_hours:
+            print("[Arm target curriculum]", stop_arm_curriculum_hours,
+                  "training hours from anchor PD targets to arms-down; reward and auxiliary agree.", flush=True)
+        if stop_arm_curriculum_hours and not self.stop_arm_aux:
+            raise ValueError("Arm curriculum requires stop arm auxiliary.")
         if self.stop_arm_aux and braking_guard_scope != "locomotion":
             raise ValueError("Stop arm auxiliary requires locomotion guard scope.")
         self.braking_guard_mode = braking_guard_mode
@@ -194,6 +201,12 @@ class MotionPriorPPO:
             raise RuntimeError("Load an anchor-compatible checkpoint before guarded training.")
         if self.braking_guard is not None:
             self.braking_guard.observe(obs, command < 1.5)
+        if self.stop_arm_aux and self.arm_curriculum.hours:
+            from scripts.stop_arm_aux import curriculum_arm_targets
+            fraction = self.arm_curriculum.fraction()
+            self.env.stop_arm_curriculum_target = curriculum_arm_targets(
+                self.braking_guard.anchor, self.env.action_manager.get_term("joint_pos"),
+                obs['actor'], fraction)
         if self.stop_arm_aux:
             self.arm_aux_samples.append(obs['actor'].detach().clone())
         return self.ppo.act(obs)
@@ -268,7 +281,8 @@ class MotionPriorPPO:
             raw = torch.cat(self.arm_aux_samples)[-4096:].clone()
             self.arm_aux_samples.clear()
             losses.update(update_stop_arms(self.ppo.get_policy(), self.braking_guard.anchor,
-                                           self.env.action_manager.get_term("joint_pos"), raw))
+                                           self.env.action_manager.get_term("joint_pos"), raw,
+                                           target_fraction=self.arm_curriculum.fraction()))
         self.updates += 1
         return losses
 
@@ -287,6 +301,7 @@ class MotionPriorPPO:
                                      arm_action_names=self.arm_action_names,
                                      teacher_sha256=self.teacher_identity,
                                      stop_arm_aux=self.stop_arm_aux,
+                                     arm_curriculum=self.arm_curriculum.save(),
                                      braking_guard_mode=self.braking_guard_mode,
                                      braking_guard=self.braking_guard.save() if self.braking_guard else None)
         return state
@@ -295,6 +310,8 @@ class MotionPriorPPO:
         result = self.ppo.load(state, load_cfg, strict)
         prior = state.get("motion_prior")
         if prior and not self.reset_prior:
+            curriculum = prior.get("arm_curriculum", dict(hours=0., elapsed_s=0.))
+            self.arm_curriculum.restore(curriculum)
             if prior.get("stop_arm_aux", False) != self.stop_arm_aux:
                 raise ValueError("Stop arm auxiliary changed; explicitly reset prior.")
             if prior.get("feature_mode", "full") != self.feature_mode:
