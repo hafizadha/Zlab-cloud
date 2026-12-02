@@ -39,6 +39,13 @@ def interpolate_arm_target(anchor_pd, desired, fraction):
     return torch.lerp(anchor_pd,desired.expand_as(anchor_pd),fraction)
 
 
+def arm_tolerance_residual(error, tolerance=0.):
+    """Zero fitting pressure inside an explicitly bounded resting-pose band."""
+    if not math.isfinite(tolerance) or not 0.<=tolerance<.3:
+        raise ValueError('Arm target tolerance must be finite and within [0,.3).')
+    return (error.abs()-tolerance).clamp_min(0.)
+
+
 def arm_pd_layout(term, raw):
     from src.tasks.velocity.config.z01_std_add_head.ball_sprint import STANDING_ARM_POSE
     names=list(term.target_names);ids=[names.index(n) for n in STANDING_ARM_POSE]
@@ -59,7 +66,7 @@ def curriculum_arm_targets(anchor, term, raw, fraction):
     return interpolate_arm_target(target,desired,fraction)
 
 
-def update_stop_arms(actor, anchor, term, raw, target_fraction=1.):
+def update_stop_arms(actor, anchor, term, raw, target_fraction=1., target_tolerance=0.):
     ids,scale,offset,desired=arm_pd_layout(term,raw)
     # Verified actor schema: velocity0:3, gravity6:9, command96:99.
     stopped=(raw[:,96:98].norm(dim=1)<=.25)&(raw[:,:2].norm(dim=1)<.3)&(raw[:,8]<-.9)
@@ -73,7 +80,7 @@ def update_stop_arms(actor, anchor, term, raw, target_fraction=1.):
     desired=interpolate_arm_target(running_target,desired,target_fraction)
     head=actor.mlp[-1];weight=head.weight;bias=head.bias
     prediction=(features @ weight[ids].T+bias[ids])*scale+offset
-    loss=(prediction[stopped]-desired[stopped]).square().mean()
+    loss=arm_tolerance_residual(prediction[stopped]-desired[stopped],target_tolerance).square().mean()
     if running.any():loss=loss+2*(prediction[running]-running_target[running]).square().mean()
     gw,gb=torch.autograd.grad(loss,(weight,bias));norm=torch.sqrt(gw.square().sum()+gb.square().sum()).clamp_min(1.)
     oldw=weight.detach().clone();oldb=bias.detach().clone();retained=1.
@@ -85,4 +92,4 @@ def update_stop_arms(actor, anchor, term, raw, target_fraction=1.):
             if torch.isfinite(after).all() and (after-before).abs().max()<=.03:break
             retained*=.5
         else:weight.copy_(oldw);bias.copy_(oldb);retained=0.
-    return {'stop_arm_aux_loss':float(loss.detach()),'stop_arm_aux_states':float(stopped.sum()),'stop_arm_aux_fraction':retained,'stop_arm_target_fraction':target_fraction}
+    return {'stop_arm_aux_loss':float(loss.detach()),'stop_arm_aux_states':float(stopped.sum()),'stop_arm_aux_fraction':retained,'stop_arm_target_fraction':target_fraction,'stop_arm_target_tolerance_rad':target_tolerance}

@@ -114,6 +114,8 @@ class BallSprintOnPolicyRunner(VelocityOnPolicyRunner):
                                       functional_guard_projection=os.environ.get("ZLAB_AMP_FUNCTIONAL_GUARD_PROJECTION", "anchor"),
                                       stop_arm_aux=os.environ.get("ZLAB_AMP_STOP_ARM_AUX") == "1",
                                       stop_arm_curriculum_hours=float(os.environ.get("ZLAB_AMP_STOP_ARM_CURRICULUM_HOURS", "0")),
+                                      stop_arm_tolerance=float(os.environ.get("ZLAB_AMP_STOP_ARM_TOLERANCE", "0")),
+                                      reset_arm_objective=os.environ.get("ZLAB_AMP_RESET_ARM_OBJECTIVE") == "1",
                                       braking_guard_projection=os.environ.get("ZLAB_AMP_BRAKING_GUARD_PROJECTION", "uniform"))
 
     def save(self, path: str, infos=None):
@@ -621,8 +623,10 @@ class SettledArmsDown(RelaxedStopArms):
         speed = robot.root_link_lin_vel_w[:, :2].norm(dim=1)
         settled = ((0.40 - speed) / 0.15).clamp(0.0, 1.0)
         gate = ((command[:, :2].norm(dim=1) <= 0.25) | (twist.stop_steps > 0)) & (robot.projected_gravity_b[:, 2] < -0.9)
-        # Smooth L1-like error retains a useful slope for raised shoulders.
-        error = (torch.sqrt(1.0 + (self.pose_error() / 0.60).square()) - 1.0).mean(dim=1)
+        # Preserve acceptable resting poses instead of forcing a unique exact angle.
+        from scripts.stop_arm_aux import arm_tolerance_residual
+        residual = arm_tolerance_residual(self.pose_error(), getattr(env, "stop_arm_tolerance", 0.))
+        error = (torch.sqrt(1.0 + (residual / 0.60).square()) - 1.0).mean(dim=1)
         return gate * settled * error.clamp_max(3.0)
 
 

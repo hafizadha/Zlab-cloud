@@ -13,4 +13,9 @@ class SettledArmsTest(unittest.TestCase):
   env=NS(scene={'robot':NS(data=NS(root_link_lin_vel_w=velocity,projected_gravity_b=gravity))},command_manager=NS(get_term=lambda _:NS(command=command,stop_steps=torch.zeros(5))))
   error=obj(env);self.assertGreater(float(error[0]),0);self.assertEqual(error[1:4].tolist(),[0.,0.,0.]);error.sum().backward();self.assertTrue(torch.isfinite(q.grad).all());self.assertTrue((q.grad[0]>0).all())
   obj.pose_error=lambda:torch.zeros(5,8);self.assertEqual(obj(env).tolist(),[0.]*5)
+  env.stop_arm_tolerance=.15
+  obj.pose_error=lambda:torch.full((5,8),.1)
+  self.assertEqual(obj(env).tolist(),[0.]*5)
+  obj.pose_error=lambda:torch.full((5,8),.2)
+  self.assertGreater(float(obj(env)[0]),0.)
 if __name__=='__main__':unittest.main()

@@ -68,4 +68,30 @@ class CurriculumTest(unittest.TestCase):
   torch.testing.assert_close(RelaxedStopArms.pose_error(obj),torch.zeros(3,8))
   env.stop_arm_curriculum_target=desired.expand(3,-1)
   torch.testing.assert_close(RelaxedStopArms.pose_error(obj),q[:,ids]-desired)
+ def test_tolerance_has_zero_gradient_inside_and_corrective_gradient_outside(self):
+  from scripts.stop_arm_aux import arm_tolerance_residual
+  x=torch.tensor([0.,.1,.15,.2,-.2],requires_grad=True)
+  residual=arm_tolerance_residual(x,.15)
+  torch.testing.assert_close(residual,torch.tensor([0.,0.,0.,.05,.05]))
+  residual.square().sum().backward()
+  torch.testing.assert_close(x.grad,torch.tensor([0.,0.,0.,.1,-.1]))
+  for bad in [-.1,.3,float('nan')]:
+   with self.assertRaises(ValueError):arm_tolerance_residual(x,bad)
+ def test_accepted_full_actor_pose_is_preserved_instead_of_chased_to_exact_target(self):
+  from src.tasks.velocity.config.z01_std_add_head.ball_sprint import STANDING_ARM_POSE
+  names=json.loads((ROOT/'src/assets/robots/Z01_std_add_head/walking_motor_profile.json').read_text())['joint_names']
+  ids=[names.index(n) for n in STANDING_ARM_POSE]
+  actor=Actor()
+  with torch.no_grad():
+   for p in actor.parameters():p.zero_()
+   actor.mlp[-1].bias[ids]=(torch.tensor(list(STANDING_ARM_POSE.values()))+.1)/.25
+  anchor=copy.deepcopy(actor);initial=copy.deepcopy(actor.state_dict())
+  raw=torch.zeros(32,99);raw[:,8]=-1.;raw[16:,96]=2.
+  term=NS(target_names=names,scale=.25,offset=0.)
+  result=update_stop_arms(actor,anchor,term,raw,target_fraction=1.,target_tolerance=.15)
+  self.assertEqual(result['stop_arm_aux_loss'],0.)
+  for k,v in initial.items():torch.testing.assert_close(actor.state_dict()[k],v,rtol=0,atol=0)
+  point=copy.deepcopy(anchor)
+  result=update_stop_arms(point,anchor,term,raw,target_fraction=1.,target_tolerance=0.)
+  self.assertGreater(result['stop_arm_aux_loss'],0.)
 if __name__=='__main__':unittest.main()

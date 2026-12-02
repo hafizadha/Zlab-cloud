@@ -16,7 +16,7 @@ class MotionPriorPPO:
                  joint_position_std_floor=0.1, pose_guidance_weight=0.0, arm_only=False,
                  leg_only=False, braking_guard_data=None, braking_guard_anchor=None,
                  braking_guard_budget=0.01, feature_mode="full",
-                 braking_guard_projection="uniform", pose_guidance_std=0.75, discriminator_learning_rate=1e-4, braking_guard_mode="head", braking_guard_scope="all", stop_arm_aux=False, functional_guard_projection="anchor", stop_arm_curriculum_hours=0.):
+                 braking_guard_projection="uniform", pose_guidance_std=0.75, discriminator_learning_rate=1e-4, braking_guard_mode="head", braking_guard_scope="all", stop_arm_aux=False, functional_guard_projection="anchor", stop_arm_curriculum_hours=0., stop_arm_tolerance=0., reset_arm_objective=False):
         if braking_guard_mode not in ("head", "functional"):
             raise ValueError("Unknown braking guard mode.")
         if braking_guard_mode == "functional" and not braking_guard_data:
@@ -32,6 +32,12 @@ class MotionPriorPPO:
         self.functional_guard_projection = functional_guard_projection
         self.braking_guard_scope = braking_guard_scope
         self.stop_arm_aux = bool(stop_arm_aux)
+        if not np.isfinite(stop_arm_tolerance) or not 0.<=stop_arm_tolerance<.3:
+            raise ValueError("Arm target tolerance must be finite and within [0,.3).")
+        if (stop_arm_tolerance or reset_arm_objective) and not self.stop_arm_aux:
+            raise ValueError("Arm objective changes require stop arm auxiliary.")
+        self.stop_arm_tolerance = float(stop_arm_tolerance)
+        self.reset_arm_objective = bool(reset_arm_objective)
         self.arm_aux_samples = []
         from scripts.stop_arm_aux import ArmTargetCurriculum
         self.arm_curriculum = ArmTargetCurriculum(stop_arm_curriculum_hours)
@@ -52,6 +58,13 @@ class MotionPriorPPO:
             raise ValueError("Braking guard currently requires leg-only adaptation.")
         self.ppo = ppo
         self.env = env.unwrapped
+        if self.stop_arm_aux:
+            self.env.stop_arm_tolerance = self.stop_arm_tolerance
+            if not stop_arm_curriculum_hours and hasattr(self.env, "stop_arm_curriculum_target"):
+                del self.env.stop_arm_curriculum_target
+        if self.stop_arm_tolerance:
+            print("[Arm tolerance objective]", self.stop_arm_tolerance,
+                  "rad; full resting target, no pressure inside band; evaluation unchanged.", flush=True)
         self.weight = weight
         self.reset_prior = reset_prior
         self.arm_only = arm_only
@@ -282,7 +295,8 @@ class MotionPriorPPO:
             self.arm_aux_samples.clear()
             losses.update(update_stop_arms(self.ppo.get_policy(), self.braking_guard.anchor,
                                            self.env.action_manager.get_term("joint_pos"), raw,
-                                           target_fraction=self.arm_curriculum.fraction()))
+                                           target_fraction=self.arm_curriculum.fraction(),
+                                           target_tolerance=self.stop_arm_tolerance))
         self.updates += 1
         return losses
 
@@ -302,6 +316,7 @@ class MotionPriorPPO:
                                      teacher_sha256=self.teacher_identity,
                                      stop_arm_aux=self.stop_arm_aux,
                                      arm_curriculum=self.arm_curriculum.save(),
+                                     stop_arm_tolerance=self.stop_arm_tolerance,
                                      braking_guard_mode=self.braking_guard_mode,
                                      braking_guard=self.braking_guard.save() if self.braking_guard else None)
         return state
@@ -310,8 +325,13 @@ class MotionPriorPPO:
         result = self.ppo.load(state, load_cfg, strict)
         prior = state.get("motion_prior")
         if prior and not self.reset_prior:
-            curriculum = prior.get("arm_curriculum", dict(hours=0., elapsed_s=0.))
-            self.arm_curriculum.restore(curriculum)
+            if self.reset_arm_objective:
+                print("[Arm objective restart] Only arm target schedule/tolerance reset; PPO/D/guard resumed.", flush=True)
+            else:
+                curriculum = prior.get("arm_curriculum", dict(hours=0., elapsed_s=0.))
+                self.arm_curriculum.restore(curriculum)
+                if prior.get("stop_arm_tolerance",0.) != self.stop_arm_tolerance:
+                    raise ValueError("Arm tolerance changed; explicitly reset arm objective.")
             if prior.get("stop_arm_aux", False) != self.stop_arm_aux:
                 raise ValueError("Stop arm auxiliary changed; explicitly reset prior.")
             if prior.get("feature_mode", "full") != self.feature_mode:
